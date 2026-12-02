@@ -4,11 +4,13 @@
 import os
 import sys
 import json
+import time
 import psutil
 import argparse
 import subprocess
 import threading
 import hashlib
+import tempfile
 from typing import Optional, TypedDict
 
 from PySide6.QtWidgets import (
@@ -17,6 +19,9 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt, Signal, QObject, QTimer, QSettings
 from PySide6.QtGui import QTextCursor, QIcon, QKeyEvent, QFont, QFontDatabase, QPalette, QColor
+
+# 草稿自动保存有效期限（秒），默认保留 24 小时内的未提交草稿
+DRAFT_TTL_SECONDS = 24 * 3600
 
 class FeedbackResult(TypedDict):
     command_logs: str
@@ -84,6 +89,23 @@ def get_dark_mode_palette(app: QApplication):
     darkPalette.setColor(QPalette.Disabled, QPalette.HighlightedText, QColor(127, 127, 127))
     darkPalette.setColor(QPalette.PlaceholderText, QColor(127, 127, 127))
     return darkPalette
+
+def play_popup_sound():
+    """在反馈窗口弹出并置顶激活时播放清脆提示音，提醒用户有交互反馈窗口"""
+    if os.environ.get("INTERACTIVE_FEEDBACK_SOUND", "true").lower() in ("false", "0", "no"):
+        return
+    try:
+        if sys.platform == "win32":
+            import winsound
+            # 播放 Windows 原生标准信息提示音（清脆友好、不刺耳）
+            winsound.MessageBeep(winsound.MB_ICONASTERISK)
+            return
+    except Exception:
+        pass
+    try:
+        QApplication.beep()
+    except Exception:
+        pass
 
 def kill_tree(process: subprocess.Popen):
     killed: list[psutil.Process] = []
@@ -194,17 +216,36 @@ def get_user_environment() -> dict[str, str]:
 class FeedbackTextEdit(QTextEdit):
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.support_html = False  # 默认不支持 HTML 粘贴（只粘贴纯文本）
+        self._force_mode = None    # 临时覆盖模式：'html' 或 'plain'
 
     def keyPressEvent(self, event: QKeyEvent):
         if event.key() == Qt.Key_Return and event.modifiers() == Qt.ControlModifier:
-            # Find the parent FeedbackUI instance and call submit
+            # 找到父级 FeedbackUI 实例并调用 submit
             parent = self.parent()
             while parent and not isinstance(parent, FeedbackUI):
                 parent = parent.parent()
             if parent:
                 parent._submit_feedback()
+        elif event.key() == Qt.Key_V and event.modifiers() == (Qt.ControlModifier | Qt.ShiftModifier):
+            # Ctrl+Shift+V: 强制以相反的模式粘贴
+            self._force_mode = "plain" if self.support_html else "html"
+            super().paste()
+            self._force_mode = None
         else:
             super().keyPressEvent(event)
+
+    def insertFromMimeData(self, source):
+        # 决定当前粘贴模式
+        mode = "html" if self.support_html else "plain"
+        if self._force_mode is not None:
+            mode = self._force_mode
+
+        if mode == "html":
+            super().insertFromMimeData(source)
+        else:
+            # 以纯文本形式插入
+            self.insertPlainText(source.text())
 
 class LogSignals(QObject):
     append_log = Signal(str)
@@ -243,6 +284,7 @@ class FeedbackUI(QMainWindow):
         state = self.settings.value("windowState")
         if state:
             self.restoreState(state)
+        self.support_html = self.settings.value("support_html", False, type=bool)
         self.settings.endGroup() # End "MainWindow_General" group
         
         # Load project-specific settings (command, auto-execute, command section visibility)
@@ -259,6 +301,13 @@ class FeedbackUI(QMainWindow):
         }
 
         self._create_ui() # self.config is used here to set initial values
+
+        # 初始化草稿防抖定时器并尝试恢复上次未提交的草稿
+        self._draft_save_timer = QTimer(self)
+        self._draft_save_timer.setSingleShot(True)
+        self._draft_save_timer.setInterval(500)
+        self._draft_save_timer.timeout.connect(self._save_draft_now)
+        self._restore_draft_if_any()
 
         # Set command section visibility AFTER _create_ui has created relevant widgets
         self.command_group.setVisible(command_section_visible)
@@ -357,12 +406,67 @@ class FeedbackUI(QMainWindow):
         self.feedback_group = QGroupBox("Feedback")
         feedback_layout = QVBoxLayout(self.feedback_group)
 
-        # Short description label (from self.prompt)
-        self.description_label = QLabel(self.prompt)
-        self.description_label.setWordWrap(True)
-        feedback_layout.addWidget(self.description_label)
+        # Prompt 提示区头部工具条（提示说明 + 一键复制按钮）
+        prompt_header_layout = QHBoxLayout()
+        prompt_title_label = QLabel("Prompt / AI 说明：")
+        prompt_title_label.setStyleSheet("font-weight: bold; color: #b0b0b0;")
+
+        self.copy_prompt_button = QPushButton("📋 复制提示内容")
+        self.copy_prompt_button.setToolTip("复制 AI 提供的说明与提示内容到剪贴板")
+        self.copy_prompt_button.setCursor(Qt.PointingHandCursor)
+        self.copy_prompt_button.setStyleSheet(
+            "QPushButton { padding: 3px 10px; font-size: 8.5pt; border-radius: 4px; background-color: #383838; color: #ffffff; border: 1px solid #505050; }"
+            "QPushButton:hover { background-color: #484848; border-color: #007acc; color: #ffffff; }"
+            "QPushButton:pressed { background-color: #282828; }"
+        )
+        self.copy_prompt_button.clicked.connect(self._copy_prompt_to_clipboard)
+
+        prompt_header_layout.addWidget(prompt_title_label)
+        prompt_header_layout.addStretch()
+        prompt_header_layout.addWidget(self.copy_prompt_button)
+        feedback_layout.addLayout(prompt_header_layout)
+
+        # AI 提示内容只读文本框（支持鼠标划选、Ctrl+C、右键菜单、以及长内容优雅垂直滚动）
+        self.prompt_display = QTextEdit()
+        self.prompt_display.setReadOnly(True)
+        self.prompt_display.setPlainText(self.prompt)
+        self.prompt_display.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
+        prompt_font = QFont(QFontDatabase.systemFont(QFontDatabase.GeneralFont))
+        prompt_font.setPointSize(9)
+        self.prompt_display.setFont(prompt_font)
+        self.prompt_display.setStyleSheet(
+            "QTextEdit { background-color: #2b2b2b; color: #e0e0e0; border: 1px solid #3c3c3c; border-radius: 4px; padding: 4px; }"
+        )
+        # 计算至少展示 6 行文本的标准舒适高度（根据字体行距计算，至少约 140px，最大可自适应至 260px 支持平滑滚动）
+        fm = self.prompt_display.fontMetrics()
+        line_height = fm.lineSpacing()
+        six_lines_height = max(140, int(line_height * 6 + 20))
+        self.prompt_display.setMinimumHeight(six_lines_height)
+        self.prompt_display.setMaximumHeight(260)
+        feedback_layout.addWidget(self.prompt_display)
+
+        # 草稿自动恢复提示条（默认隐藏，仅在检测到未提交草稿时显示）
+        self.draft_banner = QWidget()
+        self.draft_banner.setVisible(False)
+        draft_banner_layout = QHBoxLayout(self.draft_banner)
+        draft_banner_layout.setContentsMargins(6, 3, 6, 3)
+        draft_banner_label = QLabel("💾 已自动恢复上次未提交的草稿")
+        draft_banner_label.setStyleSheet("color: #d7ba7d; font-size: 8.5pt;")
+        clear_draft_button = QPushButton("清空草稿")
+        clear_draft_button.setCursor(Qt.PointingHandCursor)
+        clear_draft_button.setStyleSheet(
+            "QPushButton { padding: 2px 8px; font-size: 8pt; border-radius: 3px; background-color: #3a3a3a; color: #e0e0e0; border: 1px solid #555555; }"
+            "QPushButton:hover { background-color: #4a4a4a; border-color: #d7ba7d; }"
+        )
+        clear_draft_button.clicked.connect(self._discard_restored_draft)
+        draft_banner_layout.addWidget(draft_banner_label)
+        draft_banner_layout.addStretch()
+        draft_banner_layout.addWidget(clear_draft_button)
+        self.draft_banner.setStyleSheet("background-color: #2f2c24; border: 1px solid #5c5033; border-radius: 4px;")
 
         self.feedback_text = FeedbackTextEdit()
+        self.feedback_text.support_html = self.support_html
+        self.feedback_text.textChanged.connect(self._on_feedback_text_changed)
         font_metrics = self.feedback_text.fontMetrics()
         row_height = font_metrics.height()
         # Calculate height for 5 lines + some padding for margins
@@ -370,15 +474,31 @@ class FeedbackUI(QMainWindow):
         self.feedback_text.setMinimumHeight(5 * row_height + padding)
 
         self.feedback_text.setPlaceholderText("Enter your feedback here (Ctrl+Enter to submit)")
+
+        # Action row with Support HTML Paste checkbox and Send Feedback button
+        action_layout = QHBoxLayout()
+        self.html_paste_check = QCheckBox("Support HTML Paste")
+        self.html_paste_check.setChecked(self.support_html)
+        self.html_paste_check.stateChanged.connect(self._on_html_paste_changed)
+
         submit_button = QPushButton("&Send Feedback (Ctrl+Enter)")
         submit_button.clicked.connect(self._submit_feedback)
 
-        feedback_layout.addWidget(self.feedback_text)
-        feedback_layout.addWidget(submit_button)
+        action_layout.addWidget(self.html_paste_check)
+        action_layout.addStretch()
+        action_layout.addWidget(submit_button)
 
-        # Set minimum height for feedback_group to accommodate its contents
-        # This will be based on the description label and the 5-line feedback_text
-        self.feedback_group.setMinimumHeight(self.description_label.sizeHint().height() + self.feedback_text.minimumHeight() + submit_button.sizeHint().height() + feedback_layout.spacing() * 2 + feedback_layout.contentsMargins().top() + feedback_layout.contentsMargins().bottom() + 10) # 10 for extra padding
+        feedback_layout.addWidget(self.draft_banner)
+        feedback_layout.addWidget(self.feedback_text)
+        feedback_layout.addLayout(action_layout)
+
+        # 设置 feedback_group 的合适最小高度
+        self.feedback_group.setMinimumHeight(
+            self.prompt_display.minimumHeight() + self.feedback_text.minimumHeight() +
+            max(self.html_paste_check.sizeHint().height(), submit_button.sizeHint().height()) +
+            feedback_layout.spacing() * 3 + feedback_layout.contentsMargins().top() +
+            feedback_layout.contentsMargins().bottom() + 20
+        )
 
         # Add widgets in a specific order
         layout.addWidget(self.feedback_group)
@@ -496,9 +616,108 @@ class FeedbackUI(QMainWindow):
             self._append_log(f"Error running command: {str(e)}\n")
             self.run_button.setText("&Run")
 
+    def _copy_prompt_to_clipboard(self):
+        """将 AI 提供的说明与提示内容一键复制到剪贴板，并提供临时视觉反馈"""
+        clipboard = QApplication.clipboard()
+        if clipboard:
+            clipboard.setText(self.prompt)
+            self.copy_prompt_button.setText("✓ 已复制")
+            self.copy_prompt_button.setEnabled(False)
+            QTimer.singleShot(1800, self._reset_copy_prompt_button)
+
+    def _reset_copy_prompt_button(self):
+        """恢复复制按钮文字与状态"""
+        self.copy_prompt_button.setText("📋 复制提示内容")
+        self.copy_prompt_button.setEnabled(True)
+
+    def _on_html_paste_changed(self, state):
+        is_checked = (state == 2 or state == Qt.Checked)
+        self.support_html = is_checked
+        self.feedback_text.support_html = is_checked
+
+        # 保存设置到 QSettings
+        self.settings.beginGroup("MainWindow_General")
+        self.settings.setValue("support_html", is_checked)
+        self.settings.endGroup()
+
+    def _get_draft_file_path(self) -> str:
+        """获取当前项目专属草稿文件路径（按项目目录隔离）"""
+        draft_dir = os.path.join(tempfile.gettempdir(), "interactive_feedback_drafts")
+        return os.path.join(draft_dir, f"{self.project_group_name}.json")
+
+    def _on_feedback_text_changed(self):
+        """输入变化时防抖触发草稿自动保存"""
+        if hasattr(self, "_draft_save_timer"):
+            self._draft_save_timer.start()
+
+    def _save_draft_now(self):
+        """将当前未提交文本以原子方式写入本地草稿文件；若内容为空则清理草稿"""
+        text = self.feedback_text.toPlainText()
+        if not text.strip():
+            self._clear_draft()
+            return
+
+        draft_path = self._get_draft_file_path()
+        try:
+            os.makedirs(os.path.dirname(draft_path), exist_ok=True)
+            tmp_path = f"{draft_path}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump({"text": text, "updated_at": time.time()}, f, ensure_ascii=False)
+            os.replace(tmp_path, draft_path)
+        except OSError:
+            pass
+
+    def _clear_draft(self):
+        """删除当前项目的草稿缓存文件"""
+        draft_path = self._get_draft_file_path()
+        if os.path.exists(draft_path):
+            try:
+                os.unlink(draft_path)
+            except OSError:
+                pass
+
+    def _restore_draft_if_any(self):
+        """启动窗口时尝试恢复有效期内未提交的草稿，防止异常关闭或重启导致内容丢失"""
+        draft_path = self._get_draft_file_path()
+        if not os.path.exists(draft_path):
+            return
+
+        try:
+            with open(draft_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            text = data.get("text", "")
+            updated_at = float(data.get("updated_at", 0))
+        except Exception:
+            self._clear_draft()
+            return
+
+        if not text.strip() or (time.time() - updated_at) > DRAFT_TTL_SECONDS:
+            self._clear_draft()
+            return
+
+        self.feedback_text.blockSignals(True)
+        self.feedback_text.setPlainText(text)
+        cursor = self.feedback_text.textCursor()
+        cursor.movePosition(QTextCursor.End)
+        self.feedback_text.setTextCursor(cursor)
+        self.feedback_text.blockSignals(False)
+        self.draft_banner.setVisible(True)
+
+    def _discard_restored_draft(self):
+        """用户手动点击清空已恢复的草稿"""
+        if hasattr(self, "_draft_save_timer"):
+            self._draft_save_timer.stop()
+        self.feedback_text.clear()
+        self._clear_draft()
+        self.draft_banner.setVisible(False)
+        self.feedback_text.setFocus()
+
     def _submit_feedback(self):
+        if hasattr(self, "_draft_save_timer"):
+            self._draft_save_timer.stop()
+        self._clear_draft()
         self.feedback_result = FeedbackResult(
-            logs="".join(self.log_buffer),
+            command_logs="".join(self.log_buffer),
             interactive_feedback=self.feedback_text.toPlainText().strip(),
         )
         self.close()
@@ -516,6 +735,12 @@ class FeedbackUI(QMainWindow):
         self._append_log("Configuration saved for this project.\n")
 
     def closeEvent(self, event):
+        if hasattr(self, "_draft_save_timer"):
+            self._draft_save_timer.stop()
+        if self.feedback_result is None:
+            # 非点击提交关闭窗口时保留非空草稿，防止误关闭或异常退出丢失录入内容
+            self._save_draft_now()
+
         # Save general UI settings for the main window (geometry, state)
         self.settings.beginGroup("MainWindow_General")
         self.settings.setValue("geometry", self.saveGeometry())
@@ -531,15 +756,36 @@ class FeedbackUI(QMainWindow):
             kill_tree(self.process)
         super().closeEvent(event)
 
+    def _ensure_on_screen(self):
+        # 防止从 QSettings 恢复的窗口坐标落在所有屏幕之外（例如上次使用的副屏已断开）。
+        # 一旦窗口不可见，用户就无法关闭它，会导致 MCP 调用永远挂起、无法返回。
+        frame = self.frameGeometry()
+        for screen in QApplication.screens():
+            if screen.availableGeometry().intersects(frame):
+                return
+        # 没有任何屏幕能显示该窗口 → 重新居中到主屏
+        area = QApplication.primaryScreen().availableGeometry()
+        self.resize(min(800, area.width()), min(600, area.height()))
+        self.move(
+            area.x() + (area.width() - self.width()) // 2,
+            area.y() + (area.height() - self.height()) // 2,
+        )
+
     def run(self) -> FeedbackResult:
         self.show()
+        # 校正屏幕外坐标，并强制把窗口提到前台，避免“看不见的窗口”导致永不返回
+        self._ensure_on_screen()
+        self.raise_()
+        self.activateWindow()
+        # 窗口弹出并激活时播放清脆提示音，提醒用户输入
+        play_popup_sound()
         QApplication.instance().exec()
 
         if self.process:
             kill_tree(self.process)
 
         if not self.feedback_result:
-            return FeedbackResult(logs="".join(self.log_buffer), interactive_feedback="")
+            return FeedbackResult(command_logs="".join(self.log_buffer), interactive_feedback="")
 
         return self.feedback_result
 
@@ -560,9 +806,11 @@ def feedback_ui(project_directory: str, prompt: str, output_file: Optional[str] 
     if output_file and result:
         # Ensure the directory exists
         os.makedirs(os.path.dirname(output_file) if os.path.dirname(output_file) else ".", exist_ok=True)
-        # Save the result to the output file
-        with open(output_file, "w") as f:
-            json.dump(result, f)
+        # 使用 UTF-8 编码和临时文件原子替换写入结果，避免服务端读取到半写入文件
+        tmp_output = f"{output_file}.tmp"
+        with open(tmp_output, "w", encoding="utf-8") as f:
+            json.dump(result, f, ensure_ascii=False)
+        os.replace(tmp_output, output_file)
         return None
 
     return result
